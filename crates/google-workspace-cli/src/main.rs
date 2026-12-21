@@ -156,7 +156,7 @@ async fn run() -> Result<(), GwsError> {
     };
 
     // Build the dynamic command tree (all commands shown regardless of auth state)
-    let cli = commands::build_cli(&doc);
+    let cli = build_service_cli(&doc, &first_arg);
 
     // Re-parse args (skip argv[0] which is the binary, and argv[1] which is the service name)
     // Filter out --api-version and its value
@@ -343,6 +343,13 @@ pub fn parse_service_and_version(
     let (api_name, default_version) = services::resolve_service(service_arg)?;
     let version = version_override.unwrap_or(default_version);
     Ok((api_name, version))
+}
+
+/// Builds the dynamic CLI for the service exactly as the user typed it
+/// (e.g. `sheets` or `sheets:v4`), so that `--help` usage lines show the full
+/// command path such as `gws sheets:v4 spreadsheets get` instead of `gws spreadsheets get`.
+fn build_service_cli(doc: &discovery::RestDescription, service_arg: &str) -> clap::Command {
+    commands::build_cli(doc).bin_name(format!("gws {service_arg}"))
 }
 
 pub fn filter_args_for_subcommand(args: &[String], service_name: &str) -> Vec<String> {
@@ -708,6 +715,53 @@ mod tests {
         ];
         let filtered = filter_args_for_subcommand(&args, "drive");
         assert_eq!(filtered, vec!["gws", "files", "list", "--format", "table"]);
+    }
+
+    #[test]
+    fn test_help_usage_includes_service_path() {
+        let mut spreadsheets = crate::discovery::RestResource::default();
+        spreadsheets.methods.insert(
+            "get".to_string(),
+            crate::discovery::RestMethod {
+                id: Some("sheets.spreadsheets.get".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut resources = std::collections::HashMap::new();
+        resources.insert("spreadsheets".to_string(), spreadsheets);
+        let doc = discovery::RestDescription {
+            name: "sheets".to_string(),
+            resources,
+            ..Default::default()
+        };
+
+        for service_arg in ["sheets", "sheets:v4"] {
+            for (rest, expected) in [
+                (vec![], format!("Usage: gws {service_arg} [OPTIONS]")),
+                (
+                    vec!["spreadsheets"],
+                    format!("Usage: gws {service_arg} spreadsheets [OPTIONS]"),
+                ),
+                (
+                    vec!["spreadsheets", "get"],
+                    format!("Usage: gws {service_arg} spreadsheets get [OPTIONS]"),
+                ),
+            ] {
+                let mut args: Vec<String> = vec!["gws".into(), service_arg.into()];
+                args.extend(rest.iter().map(|s| s.to_string()));
+                args.push("--help".into());
+                let sub_args = filter_args_for_subcommand(&args, service_arg);
+                let err = build_service_cli(&doc, service_arg)
+                    .try_get_matches_from(&sub_args)
+                    .expect_err("--help should short-circuit with a help display");
+                assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+                let help = err.to_string();
+                assert!(
+                    help.contains(&expected),
+                    "expected `{expected}` in help for {args:?}, got:\n{help}"
+                );
+            }
+        }
     }
 
     #[test]
